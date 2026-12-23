@@ -1,5 +1,6 @@
 #!/bin/bash
-set -x
+# Do not add `set -x`: it would copy the callback token in INSTANCE_ID into the
+# container log.
 
 echo "Cleaning up locks"
 rm /run/mysqld/mysqld.sock.lock || true

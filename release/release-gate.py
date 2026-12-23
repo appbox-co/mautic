@@ -8,20 +8,21 @@ Exits 0 only when the local image passes every check and the authenticated
 registry definitively reports that the release tag does not exist. Any
 indeterminate registry answer fails.
 
-A probe requests /installer on the container's own address, the one the Appbox
+A probe connects to port 80 on the container's own address, the one the Appbox
 proxy uses, from before each first start.
 
 Checks:
   * image: every setting, and every file except the two replaced ones, matches
     5.2.3-3;
-  * 5.2.3-3, fresh install (the negative control): the probe reaches the web
-    installer;
+  * 5.2.3-3, fresh install (the negative control): port 80 is open before
+    Mautic is installed;
   * upgrade of that install to the new image with the same volumes and another
     PASSWORD value, and a restart: the existing login and data are kept;
   * fresh install with the new image, with special characters in the password
     and names, and a restart: port 80 stays closed until Mautic is installed,
     the owner is the only user and can log in, and one callback is sent;
-  * the install is killed part-way: the next start finishes it;
+  * the install is killed while it creates the database and again while it
+    creates the owner's account: the next start finishes it;
   * a failed mautic:install (Mautic refuses a five-character password) stops
     the container with port 80 closed, no marker and no callback, the next
     start tries again, and valid details finish it;
@@ -233,16 +234,17 @@ admin_user = 'gateadmin'
 # The random part is hidden on its own too: a shell trace or an error message
 # can print the password quoted.
 password_part = secrets.token_hex(12)
-admin_password = password_part + ' "\'$HOME `id` \\x;&'
-secret_values.update((password_part, admin_password, CALLBACK_TOKEN))
+special_password = password_part + ' "\'$HOME `id` \\x;&'
+# Mautic hashes passwords over 72 bytes in another way.
+admin_password = special_password + secrets.token_hex(24)
+secret_values.update((password_part, special_password, admin_password, CALLBACK_TOKEN))
 
 
 class Probe(threading.Thread):
-    """Requests /installer on a container's own address over and over.
+    """Connects to port 80 on a container's own address over and over.
 
-    seen counts the results: "closed" (refused), "installer" (the web installer
-    answered), "open" (any other answer before mautic_installed exists) and
-    "ready" (an answer after it).
+    seen counts the results: "closed" (refused), "early" (open before
+    mautic_installed exists) and "ready" (open after it).
     """
 
     def __init__(self, container, volumes):
@@ -253,30 +255,21 @@ class Probe(threading.Thread):
 
     def run(self):
         while not self.stopping.is_set():
-            result = self.request()
+            result = self.connect()
             self.seen[result] = self.seen.get(result, 0) + 1
             time.sleep(0.1)
 
-    def request(self):
+    def connect(self):
+        installed = self.marker.exists()
         address = subprocess.run(['docker', 'inspect', '-f', '{{.NetworkSettings.Networks.bridge.IPAddress}}',
                                   self.container], capture_output=True, text=True).stdout.strip()
         if not re.fullmatch(r'[0-9.]+', address):
             return 'closed'
-        installed = self.marker.exists()
         try:
             socket.create_connection((address, 80), timeout=5).close()
         except OSError:
             return 'closed'
-        if installed:
-            return 'ready'
-        try:
-            connection = http.client.HTTPConnection(address, 80, timeout=60)
-            connection.request('GET', '/installer', headers={'Host': self.container + '.example.test'})
-            response = connection.getresponse()
-            body = response.read().decode(errors='replace')
-        except (OSError, http.client.HTTPException):
-            return 'open'
-        return 'installer' if response.status == 200 and 'install_check_step' in body else 'open'
+        return 'ready' if installed else 'early'
 
     def finish(self, *expected):
         expect(self.is_alive(), 'the probe of %s stopped early' % self.container)
@@ -534,10 +527,10 @@ def scenario_current_fresh():
     secret_values.add(password)
     name, probe = launch('current', CURRENT, volumes, password)
     wait_ready(name, volumes, 1)
-    probe.finish('closed', 'installer', 'ready', *(['open'] if 'open' in probe.seen else []))
+    probe.finish('closed', 'early', 'ready')
     check_owner(name, password)
     query(name, "CREATE TABLE appbox_gate_marker (v VARCHAR(64)); INSERT INTO appbox_gate_marker VALUES ('%s')" % run_id)
-    log('PASS 5.2.3-3 fresh install (negative control): login works; the probe reached the web installer')
+    log('PASS 5.2.3-3 fresh install (negative control): login works; port 80 was open before the install was finished')
     database_password = read_secrets(name)[0]
     secret_values.add(database_password)
     remove(name)
@@ -545,7 +538,7 @@ def scenario_current_fresh():
 
 
 def scenario_upgrade(volumes, password, database_password):
-    name, probe = launch('upgrade', image, volumes)
+    name, _ = launch('upgrade', image, volumes)
     for start in ('upgrade', 'upgrade-restart'):
         wait_ready(name, volumes, 2)
         check_owner(name, password)
@@ -556,7 +549,6 @@ def scenario_upgrade(volumes, password, database_password):
         check_no_leaks(name, {database_password})
         if start == 'upgrade':
             run(['docker', 'restart', '-t', '60', name], timeout=300)
-    probe.finish('closed', 'ready')
     log('PASS upgrade from 5.2.3-3 with the same volumes and a restart: existing login and data kept')
     remove(name)
 
@@ -569,8 +561,9 @@ def scenario_fresh():
     expect(callbacks(volumes) == ['https://api.cylo.io/v1/apps/installed/' + INSTANCE_ID],
            'fresh: unexpected install callbacks')
     check_owner(name)
-    names = query(name, 'SELECT first_name, last_name FROM users')
-    expect(names.startswith('Gate $HOME\tO') and names.endswith('Release'), 'fresh: the names were changed')
+    # Mautic stores names HTML-escaped.
+    expect(query(name, 'SELECT first_name, last_name FROM users') == 'Gate $HOME\tO&#39;Release',
+           'fresh: the names were changed')
     check_hardened(name, 'fresh')
     password, params = read_secrets(name)
     secret_values.add(password)
@@ -602,24 +595,8 @@ def scenario_fresh():
     remove(name)
 
 
-def scenario_killed():
-    volumes = storage('killed')
-    name, probe = launch('killed', image, volumes)
-    deadline = time.time() + READY_TIMEOUT
-    while b'Creating admin user' not in run(['docker', 'logs', '--tail', '50', name]).stdout:
-        expect(running(name) and time.time() < deadline, 'killed: the install did not reach the admin step')
-        time.sleep(0.2)
-    run(['docker', 'kill', name])
-    expect(not (volumes / 'public_html' / 'mautic_installed').exists() and not callbacks(volumes),
-           'killed: the install was already finished')
-    run(['docker', 'start', name])
-    wait_ready(name, volumes, 1)
-    probe.finish('closed', 'ready')
-    check_owner(name)
-    log('PASS killed part-way: the next start finishes the install, one callback')
-    password = read_secrets(name)[0]
-    secret_values.add(password)
-    check_no_leaks(name, {password})
+def check_empty_root_password(name):
+    """An installed Mautic whose MySQL root has no password does not start."""
     # Fail closed: with MySQL root's password removed, the start-up script that
     # runs when the container is created must refuse to continue. Re-creating
     # the container would repeat the slow first-start package install, so run
@@ -636,6 +613,31 @@ def scenario_killed():
            'empty-password: mysql.sh stored credentials')
     log('PASS fail closed: on an installed Mautic whose MySQL root has no password, '
         'the start-up script stops (exit %d) instead of continuing' % attempt.returncode)
+
+
+def scenario_killed():
+    volumes = storage('killed')
+    name, probe = launch('killed', image, volumes)
+    for step in (b'Creating schema', b'Creating admin user'):
+        deadline = time.time() + READY_TIMEOUT
+        while step not in run(['docker', 'logs', name]).stdout:
+            expect(running(name) and time.time() < deadline, 'killed: the install did not reach ' + step.decode())
+            time.sleep(0.2)
+        run(['docker', 'kill', name])
+        expect(not (volumes / 'public_html' / 'mautic_installed').exists() and not callbacks(volumes),
+               'killed: the install was already finished')
+        # Mautic writes site_url last. With it, mautic:install does nothing more.
+        done = 'site_url' in (volumes / 'public_html' / 'config' / 'local.php').read_text()
+        log('killed at "%s", site_url %s' % (step.decode(), 'written' if done else 'not written yet'))
+        run(['docker', 'start', name])
+    wait_ready(name, volumes, 1)
+    probe.finish('closed', 'ready')
+    check_owner(name)
+    log('PASS killed twice: the next start finishes the install, one callback')
+    password = read_secrets(name)[0]
+    secret_values.add(password)
+    check_no_leaks(name, {password})
+    check_empty_root_password(name)
     remove(name)
 
 
@@ -647,10 +649,10 @@ def scenario_refused():
     wait_stopped(name, volumes, starts=2)
     probe.finish('closed')
     remove(name)
-    name, probe = launch('accepted', image, volumes)
+    name, probe = launch('accepted', image, volumes, special_password)
     wait_ready(name, volumes, 1)
     probe.finish('closed', 'ready')
-    check_owner(name)
+    check_owner(name, special_password)
     log('PASS refused password: closed after two starts, no callback; valid details finish the install')
     remove(name)
 

@@ -178,13 +178,16 @@ chown -R appbox:appbox /home/appbox
 # password is PASSWORD.
 owner_is_only_user() {
         runuser -u appbox -- php -d display_errors=stderr -d display_startup_errors=0 -r '
+                require "vendor/autoload.php";
                 include "config/local.php";
                 $db = new PDO("mysql:host={$parameters["db_host"]};dbname={$parameters["db_name"]}",
                         $parameters["db_user"], $parameters["db_password"]);
                 $users = $db->query("SELECT u.password, r.is_admin
                         FROM users u LEFT JOIN roles r ON r.id = u.role_id")->fetchAll();
+                // The hasher that Mautic logs in with. It treats long passwords differently from password_verify().
+                $hasher = new Symfony\Component\PasswordHasher\Hasher\NativePasswordHasher();
                 exit(count($users) === 1 && $users[0]["is_admin"]
-                        && password_verify(getenv("PASSWORD"), $users[0]["password"]) ? 0 : 1);
+                        && $hasher->verify($users[0]["password"], getenv("PASSWORD")) ? 0 : 1);
         '
 }
 

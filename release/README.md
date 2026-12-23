@@ -10,12 +10,13 @@ Dockerfile.release):
 - `scripts/30_installer.sh` no longer traces its commands, which copied the
   callback token into the container log.
 
-Existing installs have the `mautic_installed` marker, so nothing changes for
-them.
+Existing installs have the `mautic_installed` marker, so neither the install nor
+the check runs for them. Images up to 5.2.3-3 also wrote that marker when the
+install had failed; updating does not repair such an install.
 
 ## Build, gate, push
 
-From a clean checkout of branch `fix/install-before-web-server` on the Mac, after pushing:
+From a clean checkout of branch `mautic-5.2.3-4` on the Mac, after pushing:
 
     release/build-on-builder.sh trial      # build and gate, never pushes
     release/build-on-builder.sh release    # build, gate, push, print digest

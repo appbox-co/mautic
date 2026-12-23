@@ -22,8 +22,9 @@ Checks:
     and names, and a restart: port 80 stays closed until Mautic is installed,
     the owner is the only user and can log in, and one callback is sent;
   * the install is killed part-way: the next start finishes it;
-  * an install that Mautic refuses (a five-character password) stops the
-    container with port 80 closed and no callback, and valid details finish it;
+  * a failed mautic:install (Mautic refuses a five-character password) stops
+    the container with port 80 closed, no marker and no callback, the next
+    start tries again, and valid details finish it;
   * an unfinished install with a second administrator stops in the same way;
   * MySQL stays on 127.0.0.1 with its own random password, an installed Mautic
     whose MySQL root has no password does not start, and no password or
@@ -510,16 +511,19 @@ def check_owner(name, password=admin_password):
     expect(users == admin_user + '\tgate@example.com\t1', 'the owner is not the only administrator')
 
 
-def wait_stopped(name, volumes, sent=0):
-    """The container stops by itself without finishing the install."""
+def wait_stopped(name, volumes, starts=1, sent=0):
+    """Every start so far ran the install, refused it and stopped the container."""
     deadline = time.time() + READY_TIMEOUT
     while running(name):
         expect(time.time() < deadline, name + ' did not stop')
         time.sleep(2)
-    logs = run(['docker', 'logs', '--tail', '20', name], check=False)
-    expect("Mautic is not installed with only the owner's account" in (logs.stdout + logs.stderr).decode(errors='replace'),
-           name + ' stopped for another reason: ' + redact((logs.stdout + logs.stderr).decode(errors='replace'))[-2500:])
+    logs = run(['docker', 'logs', name], check=False)
+    text = (logs.stdout + logs.stderr).decode(errors='replace')
+    expect(text.count("Mautic is not installed with only the owner's account") == starts,
+           name + ' stopped for another reason: ' + redact(text)[-2500:])
     expect(not (volumes / 'public_html' / 'mautic_installed').exists(), name + ' marked the install finished')
+    expect(run(['docker', 'cp', name + ':/etc/installer_completed_mautic', '-'], check=False).returncode,
+           name + ' marked the container configured')
     expect(len(callbacks(volumes)) == sent, name + ' sent the installed callback')
 
 
@@ -640,7 +644,7 @@ def scenario_refused():
     name, probe = launch('refused', image, volumes, 'a b$c')
     wait_stopped(name, volumes)
     run(['docker', 'start', name])
-    wait_stopped(name, volumes)
+    wait_stopped(name, volumes, starts=2)
     probe.finish('closed')
     remove(name)
     name, probe = launch('accepted', image, volumes)

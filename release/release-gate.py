@@ -287,7 +287,7 @@ def storage(name):
     return base
 
 
-def launch(suffix, ref, volumes, password=admin_password):
+def launch(suffix, ref, volumes, password=admin_password, names=('Gate $HOME', "O'Release")):
     name = run_id + '-' + suffix
     shim = work / 'curl-shim'
     dpkg = work / 'dpkg-unsafe-io'
@@ -305,11 +305,11 @@ def launch(suffix, ref, volumes, password=admin_password):
          '-v', '%s:/usr/local/bin/curl:ro' % shim, '-v', '%s/cb:/gate-cb' % volumes,
          '-v', '%s:/etc/dpkg/dpkg.cfg.d/zz-release-gate:ro' % dpkg,
          '-e', 'USERNAME=' + admin_user, '-e', 'PASSWORD',
-         '-e', 'FIRSTNAME=Gate $HOME', '-e', "LASTNAME=O'Release", '-e', 'EMAIL=gate@example.com',
+         '-e', 'FIRSTNAME=' + names[0], '-e', 'LASTNAME=' + names[1], '-e', 'EMAIL=gate@example.com',
          '-e', 'URL=', '-e', 'INSTANCE_ID', ref],
         env={**os.environ, 'PASSWORD': password, 'INSTANCE_ID': INSTANCE_ID})
     containers.append(name)
-    return name, Probe(name, volumes)
+    return name
 
 
 def remove(name):
@@ -522,10 +522,11 @@ def wait_stopped(name, volumes, starts=1, sent=0):
 
 def scenario_current_fresh():
     volumes = storage('upgrade')
-    # 5.2.3-3 lets a shell split and expand the password again.
+    # 5.2.3-3 lets a shell read the values again, so it only takes plain ones.
     password = secrets.token_hex(12)
     secret_values.add(password)
-    name, probe = launch('current', CURRENT, volumes, password)
+    name = launch('current', CURRENT, volumes, password, ('Gate', 'Release'))
+    probe = Probe(name, volumes)
     wait_ready(name, volumes, 1)
     probe.finish('closed', 'early', 'ready')
     check_owner(name, password)
@@ -538,7 +539,7 @@ def scenario_current_fresh():
 
 
 def scenario_upgrade(volumes, password, database_password):
-    name, _ = launch('upgrade', image, volumes)
+    name = launch('upgrade', image, volumes)
     for start in ('upgrade', 'upgrade-restart'):
         wait_ready(name, volumes, 2)
         check_owner(name, password)
@@ -555,7 +556,8 @@ def scenario_upgrade(volumes, password, database_password):
 
 def scenario_fresh():
     volumes = storage('fresh')
-    name, probe = launch('fresh', image, volumes)
+    name = launch('fresh', image, volumes)
+    probe = Probe(name, volumes)
     wait_ready(name, volumes, 1)
     probe.finish('closed', 'ready')
     expect(callbacks(volumes) == ['https://api.cylo.io/v1/apps/installed/' + INSTANCE_ID],
@@ -617,7 +619,8 @@ def check_empty_root_password(name):
 
 def scenario_killed():
     volumes = storage('killed')
-    name, probe = launch('killed', image, volumes)
+    name = launch('killed', image, volumes)
+    probe = Probe(name, volumes)
     for step in (b'Creating schema', b'Creating admin user'):
         deadline = time.time() + READY_TIMEOUT
         while step not in run(['docker', 'logs', name]).stdout:
@@ -626,7 +629,7 @@ def scenario_killed():
         run(['docker', 'kill', name])
         expect(not (volumes / 'public_html' / 'mautic_installed').exists() and not callbacks(volumes),
                'killed: the install was already finished')
-        # Mautic writes site_url last. With it, mautic:install does nothing more.
+        # With site_url, mautic:install takes Mautic for installed on the next start.
         done = 'site_url' in (volumes / 'public_html' / 'config' / 'local.php').read_text()
         log('killed at "%s", site_url %s' % (step.decode(), 'written' if done else 'not written yet'))
         run(['docker', 'start', name])
@@ -643,13 +646,15 @@ def scenario_killed():
 
 def scenario_refused():
     volumes = storage('refused')
-    name, probe = launch('refused', image, volumes, 'a b$c')
+    name = launch('refused', image, volumes, 'a b$c')
+    probe = Probe(name, volumes)
     wait_stopped(name, volumes)
     run(['docker', 'start', name])
     wait_stopped(name, volumes, starts=2)
     probe.finish('closed')
     remove(name)
-    name, probe = launch('accepted', image, volumes, special_password)
+    name = launch('accepted', image, volumes, special_password)
+    probe = Probe(name, volumes)
     wait_ready(name, volumes, 1)
     probe.finish('closed', 'ready')
     check_owner(name, special_password)

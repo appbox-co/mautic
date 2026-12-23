@@ -139,12 +139,11 @@ fi
 echo >&2 "========================================================================"
 echo >&2
 echo >&2 "This server is now configured to run Mautic!"
-echo >&2 "The following information will be prefilled into the installer (keep password field empty):"
 echo >&2 "Host Name: $MAUTIC_DB_HOST"
 echo >&2 "Database Name: $MAUTIC_DB_NAME"
 echo >&2 "Database Username: $MAUTIC_DB_USER"
 
-# Write the database connection to the config so the installer prefills it
+# mautic:install reads the database password from here
 if [ ! -f /home/appbox/public_html/config/local.php ]; then
 
 	su -s /bin/bash appbox -c 'touch /home/appbox/public_html/config/local.php'
@@ -175,32 +174,48 @@ echo >&2 "======================================================================
 
 chown -R appbox:appbox /home/appbox
 
-if ! [ -e mautic_installed ]; then
-        /usr/sbin/php-fpm8.3 --fpm-config /home/appbox/config/php-fpm/php-fpm.conf &
-        /usr/local/bin/apache2-foreground &
+# True when Mautic has exactly one user, and it is an administrator whose
+# password is PASSWORD.
+owner_is_only_user() {
+        runuser -u appbox -- php -d display_errors=stderr -d display_startup_errors=0 -r '
+                include "config/local.php";
+                $db = new PDO("mysql:host={$parameters["db_host"]};dbname={$parameters["db_name"]}",
+                        $parameters["db_user"], $parameters["db_password"]);
+                $users = $db->query("SELECT u.password, r.is_admin
+                        FROM users u LEFT JOIN roles r ON r.id = u.role_id")->fetchAll();
+                exit(count($users) === 1 && $users[0]["is_admin"]
+                        && password_verify(getenv("PASSWORD"), $users[0]["password"]) ? 0 : 1);
+        '
+}
 
-        echo "Waiting for Mautic to come up"
-        until [[ $(curl -i -L http://localhost/installer | grep 'DOCTYPE html') ]]; do
-                printf '.'
-                sleep 1
-        done
+# The web server only starts after this script, so nobody can reach the web
+# installer. If the install fails, the container stops and the next start
+# tries again.
+if ! [ -e mautic_installed ]; then
+        # /scripts/mysql.sh starts MySQL on the first start only.
+        if ! mysqladmin --no-defaults --socket=/run/mysqld/mysqld.sock ping >/dev/null 2>&1; then
+                /etc/service/mysql/run &
+                for _ in $(seq 1 150); do
+                        mysqladmin --no-defaults --socket=/run/mysqld/mysqld.sock ping >/dev/null 2>&1 && break
+                        sleep 2
+                done
+        fi
 
         rm -rf /home/appbox/public_html/var/cache/*
 
         # Warm up the cache
         su -c "php bin/console cache:warmup --env=prod" -s /bin/bash appbox
 
-        su -c "php bin/console mautic:install -n -f --db_driver=pdo_mysql --db_host=$MAUTIC_DB_HOST --db_port=3306 --db_name=$MAUTIC_DB_NAME --db_user=$MAUTIC_DB_USER --admin_firstname=$FIRSTNAME --admin_lastname=$LASTNAME --admin_username=$USERNAME --admin_email=$EMAIL --admin_password=$PASSWORD https://$HOSTNAME 0" -s /bin/bash appbox
+        # Single quotes: the values are expanded once, by the inner shell.
+        su -s /bin/bash appbox -c 'php bin/console mautic:install -n -f --db_driver=pdo_mysql --db_host="$MAUTIC_DB_HOST" --db_port=3306 --db_name="$MAUTIC_DB_NAME" --db_user="$MAUTIC_DB_USER" --admin_firstname="$FIRSTNAME" --admin_lastname="$LASTNAME" --admin_username="$USERNAME" --admin_email="$EMAIL" --admin_password="$PASSWORD" "https://$HOSTNAME" 0'
+        if [ $? -ne 0 ] || ! owner_is_only_user; then
+                echo >&2 "error: Mautic is not installed with only the owner's account; stopping"
+                exit 1
+        fi
 fi
 
 echo "Killing MySQL"
 pkill -9 mysql
-
-echo "Killing Apache"
-pkill -9 apache2
-
-echo "Killing PHP"
-pkill -9 php
 
 touch mautic_installed
 touch /etc/installer_completed_mautic
